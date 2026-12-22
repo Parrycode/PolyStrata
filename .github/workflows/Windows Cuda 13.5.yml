@@ -1,0 +1,82 @@
+name: PolyStrata Windows CUDA 13.5
+
+on:
+  workflow_dispatch:
+    inputs:
+      cuda_arch:
+        description: "CUDA architectures (75 = GTX 1650)"
+        default: "75"
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # Copy this action folder from your working llama.cpp fork into this repo
+      - name: Install CUDA 13.5
+        uses: ./.github/actions/windows-setup-cuda
+        with:
+          cuda_version: "13.5"
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Check tools
+        shell: pwsh
+        run: |
+          nvcc --version
+          cmake --version
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { pip install ninja }
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          cmake -S engine -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DSTRATA_ENABLE_CUDA=ON `
+            -DSTRATA_BUILD_POLY=ON `
+            -DSTRATA_BUILD_TESTS=OFF `
+            "-DCMAKE_CUDA_ARCHITECTURES=${{ inputs.cuda_arch }}"
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build build --target strata-poly -j 2
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Get-ChildItem build -Recurse -Include strata-poly.exe,*.dll |
+            Copy-Item -Destination dist -Force
+          Get-ChildItem $env:CUDA_PATH -Recurse -Include cudart64_*.dll,cublas64_*.dll,cublasLt64_*.dll |
+            Copy-Item -Destination dist -Force
+          Get-ChildItem dist
+
+      - name: Add CUDA DLLs
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $base = 'https://developer.download.nvidia.com/compute/cuda/redist'
+          $m = Invoke-RestMethod "$base/redistrib_13.5.0.json"
+          foreach ($name in 'libcublas', 'cuda_cudart') {
+            $p = $m.$name.'windows-x86_64'
+            if ($p.cuda13) { $p = $p.cuda13 }
+            Invoke-WebRequest "$base/$($p.relative_path)" -OutFile "$name.zip"
+            Expand-Archive "$name.zip" -DestinationPath "redist/$name" -Force
+          }
+          Get-ChildItem redist -Recurse -Include *.dll | Copy-Item -Destination dist -Force
+          foreach ($dll in 'cublas64_13.dll', 'cudart64_13.dll') {
+            if (-not (Test-Path "dist/$dll")) { throw "$dll is missing" }
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: polystrata-win-cuda13.5
+          path: dist/
+          if-no-files-found: error
