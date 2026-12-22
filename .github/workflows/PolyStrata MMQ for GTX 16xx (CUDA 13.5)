@@ -1,0 +1,77 @@
+name: PolyStrata MMQ for GTX 16xx (CUDA 13.5)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "PolyStrata tag to build (match your installed source)"
+        default: "v0.2.20-poly.16"
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4   # your fork, for the CUDA action
+
+      - uses: actions/checkout@v4
+        with:
+          repository: simplexai-labs/PolyStrata
+          ref: ${{ inputs.ref }}
+          path: src
+
+      - name: Install CUDA 13.5
+        uses: ./.github/actions/windows-setup-cuda
+        with:
+          cuda_version: "13.5"
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Fetch pinned llama.cpp and patch for GTX 16xx
+        shell: pwsh
+        run: |
+          $commit = ((Get-Content src/engine/third_party/ggml/VERSION.txt -Raw).Trim() -split '\s+')[0]
+          git init -q llama
+          git -C llama fetch -q --depth 1 https://github.com/ggml-org/llama.cpp.git $commit
+          git -C llama checkout -q FETCH_HEAD
+          $file = 'llama/ggml/src/ggml-cuda/common.cuh'
+          $text = Get-Content $file -Raw
+          $pattern = '(__CUDA_ARCH__ >= )GGML_CUDA_CC_TURING(\s*#define TURING_MMA_AVAILABLE)'
+          if ($text -notmatch $pattern) { throw "Patch target not found in common.cuh" }
+          Set-Content $file ($text -replace $pattern, '${1}GGML_CUDA_CC_AMPERE${2}') -NoNewline
+          git -C llama diff
+
+      - name: Configure
+        shell: pwsh
+        run: |
+          $ggml = "$pwd/llama" -replace '\\','/'
+          cmake -S src/engine -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_CUDA_ARCHITECTURES=75 `
+            -DSTRATA_ENABLE_CUDA=ON `
+            -DSTRATA_BUILD_POLY=ON `
+            -DSTRATA_BUILD_TESTS=OFF `
+            -DSTRATA_POLY_MMQ=ON `
+            "-DSTRATA_GGML_DIR=$ggml"
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build build --target strata-poly -j 2
+
+      - name: Package with CUDA DLLs
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Get-ChildItem build -Recurse -Include strata-poly.exe,*.dll | Copy-Item -Destination dist -Force
+          Get-ChildItem $env:CUDA_PATH -Recurse -Include cudart64_*.dll,cublas64_*.dll,cublasLt64_*.dll |
+            Copy-Item -Destination dist -Force
+          foreach ($f in 'strata-poly.exe', 'cublas64_13.dll', 'cudart64_13.dll') {
+            if (-not (Test-Path "dist/$f")) { throw "$f is missing" }
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: polystrata-mmq-gtx16xx
+          path: dist/
